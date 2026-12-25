@@ -1,5 +1,7 @@
 # 强制中文思考（force-chinese-thinking）
 
+[GitHub 仓库](https://github.com/brkSea/dsh-force-chinese-thinking)
+
 一个 DeepSeek Harness（DSH）Host 插件：用一条“中文思考心法”约束模型的内部思考与阅读方式，并让它每个模型步骤都在场。
 
 ## 心法
