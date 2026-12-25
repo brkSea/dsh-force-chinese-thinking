@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Force Chinese thinking",
+    "description": "Installs a Chinese-thinking heart method at the front of the system prompt and repeats its short form at every model step: read the whole context, think thrice before speaking, align shared context through allusions, and return to the source before changing a conclusion. Internal reasoning stays in Simplified Chinese; the final answer follows the user's language. This is prompt-level guidance and does not change the model's native reasoning mechanism."
+  }
+}

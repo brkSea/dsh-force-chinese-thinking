@@ -1,0 +1,5 @@
+# force-chinese-thinking：强制所有智能体用简体中文进行内部思考。
+- insert:
+    - id: force-chinese-thinking
+      name: '@local/dsh-force-chinese-thinking'
+      config: {}
