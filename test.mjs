@@ -337,6 +337,13 @@ function englishChunks() {
 
 // 9. 自定义文本/顺序；空白文本退回默认。
 {
+  // 只替换心法正文不会把中文语言闸一起丢掉。
+  const compact = harness({ text: '先读全，再三思，后开口。' })
+  assert.equal(compact.section.text.includes('先读全，再三思，后开口。'), true)
+  assert.match(compact.section.text, /内部思考必须全程简体中文/)
+  assert.match(compact.section.text, /不出现英文整句、英文草稿或英文思考摘要/)
+  assert.match(compact.section.text, /代码、命令、标识符、文件名、路径、报错原文、专有名词和直接引文可以保留原文/)
+
   const { section } = harness({ text: '请始终用简体中文思考。', order: 42 })
   assert.equal(section.text, '请始终用简体中文思考。')
   assert.equal(section.order, 42)

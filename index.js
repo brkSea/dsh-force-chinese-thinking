@@ -19,6 +19,7 @@ export const inject = ['systemPrompt', 'agents']
 export const DEFAULT_SECTION_ORDER = 1
 export const HEART_LINE = '先读全，再三思，后开口。'
 export const MAX_STRIKES = 3
+export const LANGUAGE_GUARD = '内部思考必须全程简体中文，不出现英文整句、英文草稿或英文思考摘要；代码、命令、标识符、文件名、路径、报错原文、专有名词和直接引文可以保留原文。最终回复语言仍按用户要求。'
 
 export const DEFAULT_TEXT = `# 中文思考心法：先读全，再三思，后开口
 
@@ -28,7 +29,7 @@ export const DEFAULT_TEXT = `# 中文思考心法：先读全，再三思，后�
 
 ## 一、用中文想，用语境读
 
-内部思考必须全程简体中文，不出现英文整句、英文草稿或英文思考摘要；代码、命令、标识符、文件名、路径、报错原文、专有名词和直接引文可以保留原文。最终回复语言仍按用户要求。
+${LANGUAGE_GUARD}
 
 先读整句、前后段与相邻上下文：顺藤摸瓜，顺着藤摸到句、段、章；按图索骥，找人和事、前因后果的关系；望文思义，看省略、指代与弦外之音。关键词命中只是藤，不是瓜；一个词不能当答案。汉语常省略主语、宾语，使用零形回指、话题链与后句条件；补全后再判断。
 
@@ -438,6 +439,14 @@ export function maskCutArtifacts(session, before) {
   }
 }
 
+/** 自定义心法有没有自带“用中文思考”的明确约束；没有就补语言闸。 */
+function hasChineseThinkingRule(text) {
+  return /(?:全程|始终|一律|必须|只能)[^。\n]{0,10}(?:使用|用)?(?:简体)?中文[^。\n]{0,10}(?:思考|推理|思维|想)/.test(text)
+    || /(?:用|使用)(?:简体)?中文[^。\n]{0,10}(?:思考|推理|思维|想)/.test(text)
+    || /(?:简体)?中文(?:思考|推理|思维)[^。\n]{0,12}(?:必须|全程|始终|一律)/.test(text)
+    || text.includes('全程简体中文')
+}
+
 /**
  * 注册心法，并装上流内英文处置。
  * @param ctx - Cordis 上下文（需要 systemPrompt 与 agents）。
@@ -446,9 +455,12 @@ export function maskCutArtifacts(session, before) {
  */
 export function apply(ctx, config = {}) {
   const customText = config?.text
-  const text = typeof customText === 'string' && customText.trim() !== ''
-    ? customText
-    : DEFAULT_TEXT
+  const customProvided = typeof customText === 'string' && customText.trim() !== ''
+  const baseText = customProvided ? customText : DEFAULT_TEXT
+  // 自定义 text 只能替换“心法正文”，不能把“用中文思考”这个底线一起替换掉。
+  const text = customProvided && !hasChineseThinkingRule(baseText)
+    ? baseText + '\n\n' + LANGUAGE_GUARD
+    : baseText
   const order = Number.isFinite(config?.order)
     ? Number(config.order)
     : DEFAULT_SECTION_ORDER
