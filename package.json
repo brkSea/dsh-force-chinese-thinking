@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-force-chinese-thinking",
-  "version": "2.2.1",
+  "version": "3.0.0",
   "private": true,
-  "description": "A Chinese-thinking heart method plus a stream guard: cut English at the first phrase, wake with one line of the heart method, fold the committed failed step and prior loop notices out of model-visible history, cut and rerun on a second relapse, then fail the generation outright. A mandatory Chinese-language guard survives custom heart text.",
+  "description": "A Chinese-thinking heart method plus a stream guard: the first detected English reasoning fails the generation immediately. No context injection, no wake/cut reminders, and no automatic retry. A mandatory Chinese-language guard survives custom heart text.",
   "license": "MIT",
   "type": "module",
   "main": "index.js",

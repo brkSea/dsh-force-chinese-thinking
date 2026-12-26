@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Force Chinese thinking",
-    "description": "Installs the Chinese-thinking heart method at the front of the system prompt and removes the old per-step reminder. A stream guard wakes and clears at the first English phrase, folds the committed failed assistant step and earlier loop notices out of model-visible history, fails the generation outright on a later relapse, and optionally loops back to step two. Custom heart text cannot remove the mandatory Chinese-language guard. Code, paths, identifiers and quotations may remain verbatim."
+    "description": "Installs the Chinese-thinking heart method at the front of the system prompt. A stream guard watches reasoning: the first detected English phrase fails the generation immediately. No wake/cut notices are injected and there is no automatic retry. The mandatory Chinese-language guard cannot be removed by custom heart text. Code, paths, identifiers and quotations may remain verbatim."
   }
 }

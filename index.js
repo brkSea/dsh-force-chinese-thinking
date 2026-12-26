@@ -1,24 +1,20 @@
 /**
- * force-chinese-thinking — 用中文思考心法约束智能体，并在英文思考第一次冒头时当场打断。
+ * force-chinese-thinking — 用中文思考心法约束智能体，并在英文思考冒头时直接让本次生成失败。
  *
  * 运行结构：
- * 1. 在系统提示词最前部（默认顺序 1）常驻心法；
- * 2. 不再每步重复提醒。改为流内监看 reasoning：连续的英文功能词一冒头，就判断为滑坡；
- * 3. 第一次切断当前生成、丢掉尾部英文缓冲，再在下一步前把已提交的失败 assistant 消息
- *    和前面叠着的插件提示折叠掉；用一句心法发“打醒·清心·回神”；
- *    第二次截断并重跑；第三次（若配置允许则从第二步循环）直接抛错失败。回神消息只用一句心法。
+ * 1. 在系统提示词最前部（默认顺序 1）常驻心法，并保留不可省的语言闸；
+ * 2. 流内监看 reasoning：连续的英文功能词一冒头，就判断为滑坡；
+ * 3. 不注入任何“打醒/截断/回神”消息，不自动重试；检测到英文就直接抛错，让本次生成失败。
  *
  * 说明：检测的是模型已经输出到流里的推理，不是隐藏思维本身；代码、路径、标识符、
  * 直接引文可以留在中文思考里。
  */
-import { randomUUID } from 'node:crypto'
 
 export const name = 'force-chinese-thinking'
-export const inject = ['systemPrompt', 'agents']
+export const inject = ['systemPrompt']
 
 export const DEFAULT_SECTION_ORDER = 1
 export const HEART_LINE = '先读全，再三思，后开口。'
-export const MAX_STRIKES = 3
 export const LANGUAGE_GUARD = '内部思考必须全程简体中文，不出现英文整句、英文草稿或英文思考摘要；代码、命令、标识符、文件名、路径、报错原文、专有名词和直接引文可以保留原文。最终回复语言仍按用户要求。'
 
 export const DEFAULT_TEXT = `# 中文思考心法：先读全，再三思，后开口
@@ -77,22 +73,7 @@ const FUNCTION_WORDS = new Set([
   'hey', 'okay', 'ok', 'yes', 'yeah'
 ])
 
-export const WAKE_TEXT = '【打醒·清心·回神】' + HEART_LINE
-  + '刚才的思考滑成了英文，已清掉。回到中文，把当前判断重说一遍，再继续；'
-  + '代码、命令、标识符、路径、报错原文和直接引文可保留原文。'
-
-export const CUT_TEXT = '【截断】英文思考又冒出来了。' + HEART_LINE
-  + '再用英文就终止本次生成。现在直接用中文，把刚才的判断重说一遍，再继续。'
-
-export const FAILURE_TEXT = '英文思考屡教不改：本次生成直接判为失败。'
-
-function deepFreeze(value) {
-  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
-    for (const key of Object.keys(value)) deepFreeze(value[key])
-    Object.freeze(value)
-  }
-  return value
-}
+export const FAILURE_TEXT = '检测到英文思考：本次生成直接判为失败。'
 
 /**
  * 判断一段流式 reasoning 里是否已经出现连续的英文骨架词。
@@ -236,23 +217,8 @@ export function createEnglishDetector() {
 }
 
 /**
- * 把一段提醒包成 notice 消息；回神/截断都走这里。
- */
-function noticeMessage(text, summary) {
-  return deepFreeze({
-    id: randomUUID(),
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: { kind: 'force-chinese-thinking', form: 'notice', summary },
-  })
-}
-
-/**
- * 包一层 LLM 流：只监看 reasoning-delta；在英文刚冒头时切断这一步。
- *
- * 推理尾巴先留在 pending 里，正常时再放行；一旦命中英文，pending 整段丢掉，
- * 再发一个与已释放内容一致的 block-end + finish，让这一轮自己收尾。
- * 这样英文不是只被“训一句”，而是没有进入下一步的模型可见历史。
+ * 包一层 LLM 流：只监看 reasoning-delta；英文一冒头就抛错，终止本次生成。
+ * pending 缓冲只用来防误判、避免把命中前的一小段英文提前放出去；命中即弃。
  */
 export async function* guardEnglishStream(upstream, options = {}) {
   const holdChars = Number.isFinite(options.holdChars) ? Math.max(0, options.holdChars) : HOLD_CHARS
@@ -262,25 +228,18 @@ export async function* guardEnglishStream(upstream, options = {}) {
   let detector = createEnglishDetector()
   let pending = []
   let pendingChars = 0
-  let releasedText = ''
 
   try {
     for (;;) {
       const next = await iterator.next()
       if (next.done === true) {
-        for (const chunk of pending) {
-          releasedText += chunk.text
-          yield chunk
-        }
+        for (const chunk of pending) yield chunk
         return
       }
 
       const chunk = next.value
       if (chunk.type !== 'reasoning-delta') {
-        for (const pendingChunk of pending) {
-          releasedText += pendingChunk.text
-          yield pendingChunk
-        }
+        for (const pendingChunk of pending) yield pendingChunk
         pending = []
         pendingChars = 0
         yield chunk
@@ -288,14 +247,10 @@ export async function* guardEnglishStream(upstream, options = {}) {
       }
 
       if (chunk.index !== blockIndex) {
-        for (const pendingChunk of pending) {
-          releasedText += pendingChunk.text
-          yield pendingChunk
-        }
+        for (const pendingChunk of pending) yield pendingChunk
         pending = []
         pendingChars = 0
         blockIndex = chunk.index
-        releasedText = ''
         detector = createEnglishDetector()
       }
 
@@ -305,22 +260,18 @@ export async function* guardEnglishStream(upstream, options = {}) {
         const removedChars = pendingChars
         pending = []
         pendingChars = 0
-        let action = 'cut'
         try {
-          action = onDetected?.({ removedChars }) ?? 'cut'
+          onDetected?.({ removedChars })
         } catch {
-          // 记账失败时仍按截断处理。
+          // 记账失败也照样终止。
         }
-        if (action === 'fail') throw new Error(FAILURE_TEXT)
-        yield { type: 'block-end', index: blockIndex, block: { type: 'reasoning', text: releasedText } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
+        throw new Error(FAILURE_TEXT)
       }
 
       while (pendingChars > holdChars) {
         const oldest = pending.shift()
+        if (oldest === undefined) break
         pendingChars -= oldest.text.length
-        releasedText += oldest.text
         yield oldest
       }
     }
@@ -330,112 +281,6 @@ export async function* guardEnglishStream(upstream, options = {}) {
     } catch {
       // 上游已经结束或已断开。
     }
-  }
-}
-
-function messageOfEvent(session, event) {
-  try {
-    if (typeof session?.deriveEventMessage === 'function') return session.deriveEventMessage(event)
-  } catch {
-    // 退回原始事件里的 message。
-  }
-  return event?.data?.message
-}
-
-/**
- * 把“被切断那一步”已经写入模型可见历史的东西整段折叠掉。
- *
- * 只靠 pending 缓冲不够：命中之前已经放行过的前缀、已提交的 assistant 消息，
- * 以及前面几轮叠下来的插件提示，都会留在下一轮上下文里。这里把本次快照之后新增的
- * assistant 消息、它配对完整的 tool/result、以及紧挨在它前面的连续插件提示，
- * 一起替换成一条插件记录。
- *
- * @param {object} session - agent.session
- * @param {Set<number>|number[]|undefined} before - 进入这一步前的 surface 节点快照
- * @returns {number} 被折叠的节点数
- */
-export function maskCutArtifacts(session, before) {
-  if (session === null || typeof session !== 'object') return 0
-  const eventAt = session.eventAt
-  const append = session.append
-  if (typeof eventAt !== 'function' || typeof append !== 'function') return 0
-  if (!Array.isArray(session.surface?.nodes)) return 0
-  const snapshot = before instanceof Set
-    ? before
-    : new Set(Array.isArray(before) ? before : [])
-  const nodes = [...session.surface.nodes]
-
-  const isNewAssistant = (seq) => {
-    if (snapshot.has(seq)) return false
-    const event = eventAt.call(session, seq)
-    return event !== undefined && event !== null
-      && event.type === 'assistant/message' && event.surfaceOp === 'append'
-  }
-  const isPluginNotice = (seq) => {
-    const event = eventAt.call(session, seq)
-    if (event === undefined || event === null || event.type !== 'user/message') return false
-    return messageOfEvent(session, event)?.source?.kind === 'force-chinese-thinking'
-  }
-
-  let cutIndex = -1
-  for (let i = nodes.length - 1; i >= 0; i -= 1) {
-    if (isNewAssistant(nodes[i])) {
-      cutIndex = i
-      break
-    }
-  }
-  if (cutIndex < 0) return 0
-
-  const cutEvent = eventAt.call(session, nodes[cutIndex])
-  const message = messageOfEvent(session, cutEvent)
-  const content = Array.isArray(message?.content) ? message.content : []
-  const callCount = content.reduce((count, block) => count + (block?.type === 'tool-call' ? 1 : 0), 0)
-
-  let endIndex = cutIndex
-  for (let i = cutIndex + 1; i < nodes.length && endIndex - cutIndex < callCount; i += 1) {
-    const nextEvent = eventAt.call(session, nodes[i])
-    if (nextEvent === undefined || nextEvent === null || nextEvent.type !== 'tool/result') break
-    endIndex = i
-  }
-  if (endIndex - cutIndex < callCount) return 0
-
-  // 往回把前几轮留下的连续插件提示、以及同批的失败 assistant 消息也收进这一次折叠。
-  let startIndex = cutIndex
-  while (startIndex > 0) {
-    const previous = nodes[startIndex - 1]
-    if (isPluginNotice(previous) || isNewAssistant(previous)) {
-      startIndex -= 1
-      continue
-    }
-    break
-  }
-
-  const span = nodes.slice(startIndex, endIndex + 1)
-  try {
-    append.call(session, 'user/message', {
-      id: 'force-chinese-thinking-clear-' + span[0] + '-' + span[span.length - 1],
-      role: 'user',
-      content: [{
-        type: 'text',
-        text: '〔force-chinese-thinking 插件〕上一段英文思考已从模型可见历史中清除；本轮重复提示也收拢在这里。这不是用户发言。',
-      }],
-      source: {
-        kind: 'force-chinese-thinking',
-        form: 'notice',
-        summary: '英文思考与本轮重复提示已折叠',
-      },
-    }, {
-      surfaceOp: {
-        op: 'replace',
-        startSeq: span[0],
-        endSeq: span[span.length - 1],
-      },
-      sourceEventSeqs: span,
-    })
-    return span.length
-  } catch {
-    // 单步清理失败不影响本步继续；下一次 pre-step 仍会再试。
-    return 0
   }
 }
 
@@ -449,9 +294,9 @@ function hasChineseThinkingRule(text) {
 
 /**
  * 注册心法，并装上流内英文处置。
- * @param ctx - Cordis 上下文（需要 systemPrompt 与 agents）。
- * @param config - 可选配置：text/order 控制系统提示词段落；returnToSecondStep 控制
- *   第三次英文是否改为回到第二步循环（默认 false，直接失败）。
+ * 不注入任何提醒，也不自动重试：检测到英文就抛出失败，让本次生成终止。
+ * @param ctx - Cordis 上下文（需要 systemPrompt）。
+ * @param config - 可选配置：text/order 控制系统提示词段落。
  */
 export function apply(ctx, config = {}) {
   const customText = config?.text
@@ -464,17 +309,6 @@ export function apply(ctx, config = {}) {
   const order = Number.isFinite(config?.order)
     ? Number(config.order)
     : DEFAULT_SECTION_ORDER
-  const returnToSecondStep = config?.returnToSecondStep === true
-
-  const sessions = new Map()
-  const ensureState = (sessionId) => {
-    let state = sessions.get(sessionId)
-    if (state === undefined) {
-      state = { turn: undefined, strikes: 0, pending: 0, pendingScrub: false, surfaceBefore: undefined }
-      sessions.set(sessionId, state)
-    }
-    return state
-  }
 
   const disposeSection = ctx.systemPrompt.section({
     name: 'force-chinese-thinking',
@@ -483,104 +317,23 @@ export function apply(ctx, config = {}) {
     interpolate: false,
   })
 
-  // 记回合边界，并在被切断的下一步开始前，把上一步已提交的英文内容整段折叠掉。
-  const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
-    try {
-      const session = payload?.agent?.session
-      const sessionId = session?.id
-      if (sessionId !== undefined && sessionId !== null) {
-        const state = ensureState(String(sessionId))
-        if (state.turn !== payload.turn) {
-          state.turn = payload.turn
-          state.strikes = 0
-          state.pending = 0
-          state.pendingScrub = false
-          state.surfaceBefore = undefined
-        }
-        if (state.pendingScrub) {
-          try {
-            const masked = maskCutArtifacts(session, state.surfaceBefore)
-            if (masked > 0) {
-              console.debug('[' + name + '] 已折叠英文尝试与本轮提示 · 节点数=' + masked + ' · session=' + sessionId)
-            }
-          } catch (error) {
-            console.debug('[' + name + '] 折叠失败 · ' + (error instanceof Error ? error.message : String(error)))
-          }
-          state.pendingScrub = false
-        }
-        if (Array.isArray(session?.surface?.nodes)) {
-          state.surfaceBefore = new Set(session.surface.nodes)
-        }
-      }
-    } catch {
-      // 取不到会话信息不影响本步执行。
-    }
-    return next()
-  })
-
   const disposeStream = ctx.on('llm/stream', (request, next) => {
     const upstream = next()
     if (request?.purpose !== undefined || request?.sessionId === undefined) return upstream
     const sessionId = String(request.sessionId)
     return guardEnglishStream(upstream, {
       onDetected: ({ removedChars }) => {
-        const state = ensureState(sessionId)
-        state.strikes += 1
-        if (state.strikes >= MAX_STRIKES) {
-          if (returnToSecondStep) {
-            state.strikes = 2
-            state.pending += 1
-            state.pendingScrub = true
-            console.debug(
-              '[' + name + '] 英文思考回到第二步 · session=' + sessionId
-              + ' · 第 2 步 · 清掉缓冲 ' + removedChars + ' 字',
-            )
-            return 'cut'
-          }
-          state.pending = 0
-          console.debug('[' + name + '] 第 ' + MAX_STRIKES + ' 次英文滑坡 · 直接失败 · session=' + sessionId)
-          return 'fail'
-        }
-        state.pending += 1
-        state.pendingScrub = true
         console.debug(
-          '[' + name + '] 英文思考冒头 · session=' + sessionId
-          + ' · 第 ' + state.strikes + ' 次 · 清掉缓冲 ' + removedChars + ' 字',
+          '[' + name + '] 检测到英文思考 · 直接失败 · session=' + sessionId
+          + ' · 丢掉英文缓冲 ' + removedChars + ' 字',
         )
-        return 'cut'
+        return 'fail'
       },
     })
   }, { global: true })
 
-  const disposeTurnStopping = ctx.on('agent/turn-stopping', ({ agent, turn } = {}) => {
-    try {
-      const sessionId = agent?.session?.id
-      if (sessionId === undefined || sessionId === null) return
-      const key = String(sessionId)
-      const state = ensureState(key)
-      if (state.pending === 0) return
-      state.pending = 0
-      if (state.turn === undefined) state.turn = turn
-      if (state.strikes >= MAX_STRIKES) {
-        console.debug('[' + name + '] 第 ' + state.strikes + ' 次英文滑坡 · 兜底：不再续跑 · session=' + key)
-        return
-      }
-      const message = state.strikes <= 1 ? WAKE_TEXT : CUT_TEXT
-      const summary = state.strikes <= 1 ? '英文思考冒头：打醒、清心、回神' : '英文思考再犯：截断'
-      try {
-        agent.steer(noticeMessage(message, summary))
-      } catch (error) {
-        console.debug('[' + name + '] steer 失败 · ' + (error instanceof Error ? error.message : String(error)))
-      }
-    } catch (error) {
-      console.debug('[' + name + '] turn-stopping 处理失败 · ' + (error instanceof Error ? error.message : String(error)))
-    }
-  })
-
   return () => {
     disposeSection?.()
-    disposePreStep?.()
     disposeStream?.()
-    disposeTurnStopping?.()
   }
 }
