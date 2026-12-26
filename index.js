@@ -1,21 +1,23 @@
 /**
- * force-chinese-thinking — 用一条中文思考心法约束智能体的内部思考与阅读方式。
+ * force-chinese-thinking — 用中文思考心法约束智能体，并在英文思考第一次冒头时当场打断。
  *
  * 运行结构：
- * 1. 在系统提示词最前部（默认顺序 1，身份/人设之后）注册“先读全，再三思，后开口”的心法；
- * 2. 每个模型步骤末尾由 agent/pre-step 追加一条简短 system-reminder，让心法每一步都在场；
- * 3. 心法自然展开为中文思考、语境压缩、引经据典、分层与文件、真值源等原则，
- *    不再堆叠成贴满课本的条目清单。
+ * 1. 在系统提示词最前部（默认顺序 1）常驻心法；
+ * 2. 不再每步重复提醒。改为流内监看 reasoning：连续的英文功能词一冒头，就判断为滑坡；
+ * 3. 第一次切断当前生成、丢掉尾部英文缓冲，再用一句心法发“打醒·清心·回神”；
+ *    第二次截断并警告；第三次不再续跑。回神消息只用一句心法。
  *
- * 说明：这是提示词层面的约束。DSH 和模型供应商都不提供修改或校验模型原生隐藏
- * 推理语言的接口；插件能做的是把心法放进系统提示词与每一步输入，并保持可读、可还原。
+ * 说明：检测的是模型已经输出到流里的推理，不是隐藏思维本身；代码、路径、标识符、
+ * 直接引文可以留在中文思考里。
  */
 import { randomUUID } from 'node:crypto'
 
 export const name = 'force-chinese-thinking'
-export const inject = ['systemPrompt']
+export const inject = ['systemPrompt', 'agents']
 
 export const DEFAULT_SECTION_ORDER = 1
+export const HEART_LINE = '先读全，再三思，后开口。'
+export const MAX_STRIKES = 3
 
 export const DEFAULT_TEXT = `# 中文思考心法：先读全，再三思，后开口
 
@@ -45,9 +47,40 @@ export const DEFAULT_TEXT = `# 中文思考心法：先读全，再三思，后�
 
 反例：把旧摘要里的“未点名/待定”当原文；用关键词命中一个词就把它当答案；把旧结论复制到多份派生文件却只改一处；用一堆路径、行号与条目贴满课本，却读不出整本书在说什么。真正要留下的，是一句话就能解压出语境的判断；出手前过一遍正证、反证、后果，再开口。`
 
-export const DEFAULT_REMINDER = `<system-reminder>
-【中文思考心法】先读全：顺着原文把语境、前因后果、省略与指代串起来，再答；开口前三思：正面的依据、反面的证据、说出去的后果；引典是为了对齐共同语境，不是装饰；被问“你确定吗”先回原文核对，再决定坚持还是改。思考全程用简体中文，不出现英文整句或英文思考摘要；代码、路径、标识符与直接引文可保留原文。压缩语境，不压缩切片；关键处可解压、用户可读。
-</system-reminder>`
+const HOLD_CHARS = 200
+const MIN_ENGLISH_WORDS = 5
+const MIN_FUNCTION_WORDS = 3
+const MAX_WINDOW_WORDS = 12
+
+const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/
+const LATIN_RE = /[A-Za-z]/
+
+// 只做“英文句子的骨架词”识别。单个代码标识符、路径、直接引文不算；
+// 连续英文功能词达到门槛，才说明思路已经切到英文。
+const FUNCTION_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'then', 'else', 'so', 'because', 'as', 'than',
+  'that', 'this', 'these', 'those', 'it', 'its', "it's", 'is', 'are', 'was', 'were', 'be',
+  'been', 'being', 'am', 'do', 'does', 'did', 'done', 'have', 'has', 'had', 'i', 'me', 'my',
+  'mine', 'we', 'us', 'our', 'ours', 'you', 'your', 'yours', 'he', 'him', 'his', 'she', 'her',
+  'hers', 'they', 'them', 'their', 'theirs', 'to', 'of', 'in', 'on', 'at', 'for', 'with', 'from',
+  'by', 'about', 'into', 'over', 'after', 'before', 'between', 'through', 'during', 'without',
+  'within', 'under', 'above', 'below', 'up', 'down', 'out', 'off', 'onto', 'upon', 'not', 'no',
+  'nor', 'can', 'could', 'will', 'would', 'shall', 'should', 'may', 'might', 'must', 'let',
+  'lets', "let's", 'just', 'now', 'also', 'very', 'more', 'most', 'some', 'any', 'all', 'each',
+  'every', 'both', 'few', 'many', 'much', 'such', 'only', 'own', 'same', 'other', 'another',
+  'again', 'further', 'once', 'while', 'until', 'although', 'though', 'whether', 'like', 'when',
+  'where', 'why', 'how', 'what', 'which', 'who', 'whom', 'whose', 'there', 'here', 'maybe',
+  'perhaps', 'really', 'actually', 'basically', 'simply', 'still', 'yet', 'already', 'even',
+  'ever', 'never', 'always', 'often', 'sometimes', 'usually', 'rather', 'quite', 'too', 'enough',
+  'hey', 'okay', 'ok', 'yes', 'yeah'
+])
+
+export const WAKE_TEXT = '【打醒·清心·回神】' + HEART_LINE
+  + '刚才的思考滑成了英文，已清掉。回到中文，把当前判断重说一遍，再继续；'
+  + '代码、命令、标识符、路径、报错原文和直接引文可保留原文。'
+
+export const CUT_TEXT = '【截断】英文思考又冒出来了。' + HEART_LINE
+  + '再用英文就终止本次生成。现在直接用中文，把刚才的判断重说一遍，再继续。'
 
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -58,23 +91,246 @@ function deepFreeze(value) {
 }
 
 /**
- * 构造每一步注入的用户角色提醒消息。
- * @param text - 提醒文本。
- * @returns 已冻结、带唯一 id 和自定义来源的 UserMessage。
+ * 判断一段流式 reasoning 里是否已经出现连续的英文骨架词。
+ *
+ * 只认普通正文：代码围栏、行内代码、成对双引号和中文引号里的英文都跳过；
+ * 一旦遇到中文，窗口清零。连续英文功能词达到 5 个词、其中至少 3 个功能词，就返回 true。
+ * 这不是“思考质量判据”，只是“思路已经切到英文”的早触发信号。
  */
-function reminderMessage(text) {
+export function createEnglishDetector() {
+  let mode = 'normal'
+  let quoteClose = ''
+  let tickRun = 0
+  let word = ''
+  let windowWords = []
+  let fired = false
+
+  function resetWindow() {
+    windowWords = []
+    word = ''
+  }
+
+  function endWord() {
+    if (word === '') return false
+    const lower = word.toLowerCase()
+    word = ''
+    windowWords.push(lower)
+    if (windowWords.length > MAX_WINDOW_WORDS) windowWords.shift()
+    if (windowWords.length < MIN_ENGLISH_WORDS) return false
+    let functionCount = 0
+    for (const item of windowWords) {
+      if (FUNCTION_WORDS.has(item)) functionCount += 1
+    }
+    if (functionCount >= MIN_FUNCTION_WORDS) {
+      fired = true
+      return true
+    }
+    return false
+  }
+
+  function push(text) {
+    if (fired) return false
+    const source = String(text ?? '')
+    for (const ch of source) {
+      if (mode === 'quote') {
+        if (ch === quoteClose) {
+          mode = 'normal'
+          quoteClose = ''
+          resetWindow()
+        }
+        continue
+      }
+
+      if (mode === 'fence') {
+        if (ch === '`') {
+          tickRun += 1
+          continue
+        }
+        if (tickRun > 0) {
+          const run = tickRun
+          tickRun = 0
+          if (run >= 3) {
+            mode = 'normal'
+            resetWindow()
+          }
+          if (mode === 'fence') continue
+        } else {
+          continue
+        }
+      } else if (mode === 'inline') {
+        if (ch === '`') {
+          tickRun += 1
+          continue
+        }
+        if (tickRun > 0) {
+          const run = tickRun
+          tickRun = 0
+          if (run === 1) {
+            mode = 'normal'
+            resetWindow()
+          }
+          if (mode === 'inline') continue
+        } else {
+          continue
+        }
+      } else {
+        if (ch === '`') {
+          tickRun += 1
+          continue
+        }
+        if (tickRun > 0) {
+          const run = tickRun
+          tickRun = 0
+          if (run >= 3) {
+            mode = 'fence'
+            resetWindow()
+            continue
+          }
+          if (run === 1) {
+            mode = 'inline'
+            resetWindow()
+            continue
+          }
+          resetWindow()
+        }
+      }
+
+      if (ch === '"') {
+        mode = 'quote'
+        quoteClose = '"'
+        resetWindow()
+        continue
+      }
+      if (ch === '“') {
+        mode = 'quote'
+        quoteClose = '”'
+        resetWindow()
+        continue
+      }
+      if (ch === '”') continue
+      if (CJK_RE.test(ch)) {
+        resetWindow()
+        continue
+      }
+      if (LATIN_RE.test(ch)) {
+        word += ch
+        continue
+      }
+      if (word !== '' && (ch === "'" || ch === '’')) {
+        word += ch
+        continue
+      }
+      if (endWord()) return true
+    }
+    return false
+  }
+
+  return {
+    push,
+    get fired() { return fired },
+  }
+}
+
+/**
+ * 把一段提醒包成 notice 消息；回神/截断都走这里。
+ */
+function noticeMessage(text, summary) {
   return deepFreeze({
     id: randomUUID(),
     role: 'user',
     content: [{ type: 'text', text }],
-    source: { kind: 'force-chinese-thinking', form: 'reminder' },
+    source: { kind: 'force-chinese-thinking', form: 'notice', summary },
   })
 }
 
 /**
- * 注册强制中文思考的系统提示词段落，并在每个模型步骤末尾注入提醒。
- * @param ctx - Cordis 上下文（需要 systemPrompt 服务）。
- * @param config - 可选配置：text/order 控制系统提示词段落；remindEveryStep/reminderText 控制每步提醒。
+ * 包一层 LLM 流：只监看 reasoning-delta；在英文刚冒头时切断这一步。
+ *
+ * 推理尾巴先留在 pending 里，正常时再放行；一旦命中英文，pending 整段丢掉，
+ * 再发一个与已释放内容一致的 block-end + finish，让这一轮自己收尾。
+ * 这样英文不是只被“训一句”，而是没有进入下一步的模型可见历史。
+ */
+export async function* guardEnglishStream(upstream, options = {}) {
+  const holdChars = Number.isFinite(options.holdChars) ? Math.max(0, options.holdChars) : HOLD_CHARS
+  const onDetected = typeof options.onDetected === 'function' ? options.onDetected : undefined
+  const iterator = upstream[Symbol.asyncIterator]()
+  let blockIndex = -1
+  let detector = createEnglishDetector()
+  let pending = []
+  let pendingChars = 0
+  let releasedText = ''
+
+  try {
+    for (;;) {
+      const next = await iterator.next()
+      if (next.done === true) {
+        for (const chunk of pending) {
+          releasedText += chunk.text
+          yield chunk
+        }
+        return
+      }
+
+      const chunk = next.value
+      if (chunk.type !== 'reasoning-delta') {
+        for (const pendingChunk of pending) {
+          releasedText += pendingChunk.text
+          yield pendingChunk
+        }
+        pending = []
+        pendingChars = 0
+        yield chunk
+        continue
+      }
+
+      if (chunk.index !== blockIndex) {
+        for (const pendingChunk of pending) {
+          releasedText += pendingChunk.text
+          yield pendingChunk
+        }
+        pending = []
+        pendingChars = 0
+        blockIndex = chunk.index
+        releasedText = ''
+        detector = createEnglishDetector()
+      }
+
+      pending.push(chunk)
+      pendingChars += chunk.text.length
+      if (detector.push(chunk.text)) {
+        const removedChars = pendingChars
+        pending = []
+        pendingChars = 0
+        try {
+          onDetected?.({ removedChars })
+        } catch {
+          // 记账失败不影响切断。
+        }
+        yield { type: 'block-end', index: blockIndex, block: { type: 'reasoning', text: releasedText } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+
+      while (pendingChars > holdChars) {
+        const oldest = pending.shift()
+        pendingChars -= oldest.text.length
+        releasedText += oldest.text
+        yield oldest
+      }
+    }
+  } finally {
+    try {
+      await iterator.return?.()
+    } catch {
+      // 上游已经结束或已断开。
+    }
+  }
+}
+
+/**
+ * 注册心法，并装上流内英文处置。
+ * @param ctx - Cordis 上下文（需要 systemPrompt 与 agents）。
+ * @param config - 可选配置：text/order 控制系统提示词段落。
  */
 export function apply(ctx, config = {}) {
   const customText = config?.text
@@ -85,31 +341,87 @@ export function apply(ctx, config = {}) {
     ? Number(config.order)
     : DEFAULT_SECTION_ORDER
 
+  const sessions = new Map()
+  const ensureState = (sessionId) => {
+    let state = sessions.get(sessionId)
+    if (state === undefined) {
+      state = { turn: undefined, strikes: 0, pending: 0 }
+      sessions.set(sessionId, state)
+    }
+    return state
+  }
+
   const disposeSection = ctx.systemPrompt.section({
     name: 'force-chinese-thinking',
     order,
     text,
-    // 文本中不需要解析 {{variable}}，保持原样可避免未来提示词变量冲突。
     interpolate: false,
   })
 
-  // 每步提醒默认为开；仅在显式关闭时跳过。
-  if (config?.remindEveryStep !== false) {
-    const customReminder = config?.reminderText
-    const reminderText = typeof customReminder === 'string' && customReminder.trim() !== ''
-      ? customReminder
-      : DEFAULT_REMINDER
+  // 仅用来记“第几回合”：同一回合内连犯升级，换一回合重新从第一层开始。
+  const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
+    try {
+      const sessionId = payload?.agent?.session?.id
+      if (sessionId !== undefined && sessionId !== null) {
+        const state = ensureState(String(sessionId))
+        if (state.turn !== payload.turn) {
+          state.turn = payload.turn
+          state.strikes = 0
+          state.pending = 0
+        }
+      }
+    } catch {
+      // 取不到会话信息不影响本步执行。
+    }
+    return next()
+  })
 
-    ctx.on('agent/pre-step', async ({ step }, next) => {
-      const decision = await next()
-      // 拒绝进入步骤时保持原决定。
-      if (decision.kind === 'reject') return decision
-      // 与 agent-instructions 相同：空的 Step 1 不应由我们的提醒凭空造出一次模型请求。
-      if (step === 1 && decision.messages.length === 0) return decision
-      // 追加在所有已领取消息与运行时上下文之后，尽量靠近模型生成位置。
-      return { ...decision, messages: [...decision.messages, reminderMessage(reminderText)] }
+  const disposeStream = ctx.on('llm/stream', (request, next) => {
+    const upstream = next()
+    if (request?.purpose !== undefined || request?.sessionId === undefined) return upstream
+    const sessionId = String(request.sessionId)
+    return guardEnglishStream(upstream, {
+      onDetected: ({ removedChars }) => {
+        const state = ensureState(sessionId)
+        state.strikes += 1
+        state.pending += 1
+        console.debug(
+          '[' + name + '] 英文思考冒头 · session=' + sessionId
+          + ' · 第 ' + state.strikes + ' 次 · 清掉缓冲 ' + removedChars + ' 字',
+        )
+      },
     })
-  }
+  }, { global: true })
 
-  return disposeSection
+  const disposeTurnStopping = ctx.on('agent/turn-stopping', ({ agent, turn } = {}) => {
+    try {
+      const sessionId = agent?.session?.id
+      if (sessionId === undefined || sessionId === null) return
+      const key = String(sessionId)
+      const state = ensureState(key)
+      if (state.pending === 0) return
+      state.pending = 0
+      if (state.turn === undefined) state.turn = turn
+      if (state.strikes >= MAX_STRIKES) {
+        console.debug('[' + name + '] 第 ' + state.strikes + ' 次英文滑坡 · 终止 · session=' + key)
+        return
+      }
+      const message = state.strikes <= 1 ? WAKE_TEXT : CUT_TEXT
+      const summary = state.strikes <= 1 ? '英文思考冒头：打醒、清心、回神' : '英文思考再犯：截断'
+      try {
+        agent.steer(noticeMessage(message, summary))
+      } catch (error) {
+        console.debug('[' + name + '] steer 失败 · ' + (error instanceof Error ? error.message : String(error)))
+      }
+    } catch (error) {
+      console.debug('[' + name + '] turn-stopping 处理失败 · ' + (error instanceof Error ? error.message : String(error)))
+    }
+  })
+
+  return () => {
+    disposeSection?.()
+    disposePreStep?.()
+    disposeStream?.()
+    disposeTurnStopping?.()
+  }
 }

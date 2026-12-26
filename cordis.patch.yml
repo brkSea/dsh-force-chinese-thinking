@@ -1,4 +1,4 @@
-# force-chinese-thinking：强制所有智能体用简体中文进行内部思考。
+# force-chinese-thinking：中文思考心法常驻；英文推理流一冒头就打断、清扫、回神，再犯截断，第三次不再续跑。
 - insert:
     - id: force-chinese-thinking
       name: '@local/dsh-force-chinese-thinking'
