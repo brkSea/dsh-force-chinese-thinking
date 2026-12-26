@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-force-chinese-thinking",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "A Chinese-thinking heart method plus a stream guard: cut English reasoning at the first English phrase, wake with one line of the heart method, cut again on relapse, then stop.",
+  "description": "A Chinese-thinking heart method plus a stream guard: cut English at the first phrase, wake with one line of the heart method, cut and rerun on a second relapse, then fail the generation outright.",
   "license": "MIT",
   "type": "module",
   "main": "index.js",

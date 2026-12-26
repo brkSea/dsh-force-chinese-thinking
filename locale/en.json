@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Force Chinese thinking",
-    "description": "Installs the Chinese-thinking heart method at the front of the system prompt and removes the old per-step reminder. A stream guard cuts reasoning at the first English phrase, clears the buffered English tail, and wakes the model with one line of the heart method; it cuts harder on a second relapse and stops on the third. Code, paths, identifiers and quotations may remain verbatim."
+    "description": "Installs the Chinese-thinking heart method at the front of the system prompt and removes the old per-step reminder. A stream guard wakes and clears at the first English phrase, cuts and reruns on a second relapse, and fails the generation outright if that rerun still drifts. returnToSecondStep optionally loops back to step two. Code, paths, identifiers and quotations may remain verbatim."
   }
 }

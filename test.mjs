@@ -6,6 +6,7 @@ import {
   CUT_TEXT,
   DEFAULT_SECTION_ORDER,
   DEFAULT_TEXT,
+  FAILURE_TEXT,
   HEART_LINE,
   MAX_STRIKES,
   WAKE_TEXT,
@@ -168,7 +169,7 @@ function englishChunks() {
   assert.deepEqual(out, chunks)
 }
 
-// 6. 升阶：第一次“打醒/清心/回神”，第二次“截断”，第三次不再续跑。
+// 6. 三阶：第一次“打醒/清心/回神”，第二次“截断后重跑”，第三次直接失败；没有第三次机会。
 {
   const { listeners } = harness(undefined)
   const preStep = listeners.get('agent/pre-step')
@@ -207,18 +208,59 @@ function englishChunks() {
   assert.match(steered[1].content[0].text, /截断/)
   assert.ok(steered[1].content[0].text.includes(HEART_LINE))
 
-  await ingestEnglish()
+  await assert.rejects(
+    async () => ingestEnglish(),
+    new RegExp(FAILURE_TEXT),
+    'third English strike must fail directly',
+  )
   assert.equal(steered.length, 2, 'third English strike must not steer again')
   assert.equal(MAX_STRIKES, 3)
 
-  // 新回合重新从第一层开始。
+  // 新的用户回合重新起算；这只是下一回合，不是本回合的第三次机会。
   await preStep({ agent, turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
   await ingestEnglish()
   assert.equal(steered.length, 3)
   assert.equal(steered[2].content[0].text, WAKE_TEXT)
 }
 
-// 7. 自定义文本/顺序；空白文本退回默认。
+// 7. 可选 returnToSecondStep：第三次不死，回到第二步继续截断重跑。
+{
+  const { listeners } = harness({ returnToSecondStep: true })
+  const preStep = listeners.get('agent/pre-step')
+  const stream = listeners.get('llm/stream')
+  const turnStopping = listeners.get('agent/turn-stopping')
+  const steered = []
+  const agent = {
+    session: { id: 's2' },
+    steer(message) {
+      steered.push(message)
+    },
+  }
+
+  await preStep({ agent, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+
+  async function ingestEnglish() {
+    const request = { sessionId: 's2' }
+    for await (const chunk of stream(request, () => asyncStream(englishChunks()))) void chunk
+    turnStopping({ agent, turn: 1 })
+  }
+
+  await ingestEnglish()
+  assert.equal(steered.length, 1)
+  assert.equal(steered[0].content[0].text, WAKE_TEXT)
+  await ingestEnglish()
+  assert.equal(steered.length, 2)
+  assert.equal(steered[1].content[0].text, CUT_TEXT)
+
+  await ingestEnglish()
+  assert.equal(steered.length, 3, 'returnToSecondStep re-enters step two instead of failing')
+  assert.equal(steered[2].content[0].text, CUT_TEXT)
+  await ingestEnglish()
+  assert.equal(steered.length, 4)
+  assert.equal(steered[3].content[0].text, CUT_TEXT)
+}
+
+// 8. 自定义文本/顺序；空白文本退回默认。
 {
   const { section } = harness({ text: '请始终用简体中文思考。', order: 42 })
   assert.equal(section.text, '请始终用简体中文思考。')

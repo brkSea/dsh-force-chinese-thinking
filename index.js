@@ -5,7 +5,7 @@
  * 1. 在系统提示词最前部（默认顺序 1）常驻心法；
  * 2. 不再每步重复提醒。改为流内监看 reasoning：连续的英文功能词一冒头，就判断为滑坡；
  * 3. 第一次切断当前生成、丢掉尾部英文缓冲，再用一句心法发“打醒·清心·回神”；
- *    第二次截断并警告；第三次不再续跑。回神消息只用一句心法。
+ *    第二次截断并重跑；第三次（若配置允许则从第二步循环）直接抛错失败。回神消息只用一句心法。
  *
  * 说明：检测的是模型已经输出到流里的推理，不是隐藏思维本身；代码、路径、标识符、
  * 直接引文可以留在中文思考里。
@@ -81,6 +81,8 @@ export const WAKE_TEXT = '【打醒·清心·回神】' + HEART_LINE
 
 export const CUT_TEXT = '【截断】英文思考又冒出来了。' + HEART_LINE
   + '再用英文就终止本次生成。现在直接用中文，把刚才的判断重说一遍，再继续。'
+
+export const FAILURE_TEXT = '英文思考屡教不改：本次生成直接判为失败。'
 
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -301,11 +303,13 @@ export async function* guardEnglishStream(upstream, options = {}) {
         const removedChars = pendingChars
         pending = []
         pendingChars = 0
+        let action = 'cut'
         try {
-          onDetected?.({ removedChars })
+          action = onDetected?.({ removedChars }) ?? 'cut'
         } catch {
-          // 记账失败不影响切断。
+          // 记账失败时仍按截断处理。
         }
+        if (action === 'fail') throw new Error(FAILURE_TEXT)
         yield { type: 'block-end', index: blockIndex, block: { type: 'reasoning', text: releasedText } }
         yield { type: 'finish', reason: { kind: 'stop' } }
         return
@@ -330,7 +334,8 @@ export async function* guardEnglishStream(upstream, options = {}) {
 /**
  * 注册心法，并装上流内英文处置。
  * @param ctx - Cordis 上下文（需要 systemPrompt 与 agents）。
- * @param config - 可选配置：text/order 控制系统提示词段落。
+ * @param config - 可选配置：text/order 控制系统提示词段落；returnToSecondStep 控制
+ *   第三次英文是否改为回到第二步循环（默认 false，直接失败）。
  */
 export function apply(ctx, config = {}) {
   const customText = config?.text
@@ -340,6 +345,7 @@ export function apply(ctx, config = {}) {
   const order = Number.isFinite(config?.order)
     ? Number(config.order)
     : DEFAULT_SECTION_ORDER
+  const returnToSecondStep = config?.returnToSecondStep === true
 
   const sessions = new Map()
   const ensureState = (sessionId) => {
@@ -384,11 +390,26 @@ export function apply(ctx, config = {}) {
       onDetected: ({ removedChars }) => {
         const state = ensureState(sessionId)
         state.strikes += 1
+        if (state.strikes >= MAX_STRIKES) {
+          if (returnToSecondStep) {
+            state.strikes = 2
+            state.pending += 1
+            console.debug(
+              '[' + name + '] 英文思考回到第二步 · session=' + sessionId
+              + ' · 第 2 步 · 清掉缓冲 ' + removedChars + ' 字',
+            )
+            return 'cut'
+          }
+          state.pending = 0
+          console.debug('[' + name + '] 第 ' + MAX_STRIKES + ' 次英文滑坡 · 直接失败 · session=' + sessionId)
+          return 'fail'
+        }
         state.pending += 1
         console.debug(
           '[' + name + '] 英文思考冒头 · session=' + sessionId
           + ' · 第 ' + state.strikes + ' 次 · 清掉缓冲 ' + removedChars + ' 字',
         )
+        return 'cut'
       },
     })
   }, { global: true })
@@ -403,7 +424,7 @@ export function apply(ctx, config = {}) {
       state.pending = 0
       if (state.turn === undefined) state.turn = turn
       if (state.strikes >= MAX_STRIKES) {
-        console.debug('[' + name + '] 第 ' + state.strikes + ' 次英文滑坡 · 终止 · session=' + key)
+        console.debug('[' + name + '] 第 ' + state.strikes + ' 次英文滑坡 · 兜底：不再续跑 · session=' + key)
         return
       }
       const message = state.strikes <= 1 ? WAKE_TEXT : CUT_TEXT
