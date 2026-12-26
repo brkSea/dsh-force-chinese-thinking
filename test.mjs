@@ -260,7 +260,82 @@ function englishChunks() {
   assert.equal(steered[3].content[0].text, CUT_TEXT)
 }
 
-// 8. 自定义文本/顺序；空白文本退回默认。
+// 8. 切掉之后：下一步开始前，把已提交的失败 assistant 消息从模型可见历史中折叠掉。
+{
+  const { listeners } = harness(undefined)
+  const preStep = listeners.get('agent/pre-step')
+  const stream = listeners.get('llm/stream')
+
+  const nodes = []
+  const events = new Map()
+  let nextSeq = 1
+  const appends = []
+  function addEvent(type, data, opts) {
+    const seq = nextSeq
+    nextSeq += 1
+    events.set(seq, { seq, type, data, surfaceOp: opts?.surfaceOp })
+    if (opts?.surfaceOp === 'append') nodes.push(seq)
+    if (opts?.surfaceOp?.op === 'replace') {
+      const start = nodes.indexOf(opts.surfaceOp.startSeq)
+      const end = nodes.indexOf(opts.surfaceOp.endSeq)
+      if (start < 0 || end < start) throw new Error('bad replace range in test')
+      nodes.splice(start, end - start + 1, seq)
+    }
+    return seq
+  }
+  addEvent('user/message', { message: { id: 'u0', role: 'user', content: [] } }, { surfaceOp: 'append' })
+
+  const session = {
+    id: 's3',
+    surface: { nodes },
+    eventAt(seq) { return events.get(seq) },
+    deriveEventMessage(event) { return event?.data?.message },
+    append(type, data, opts) {
+      appends.push({ type, data, opts })
+      addEvent(type, { message: data }, opts)
+      return {}
+    },
+  }
+  const agent = {
+    session,
+    steer() {},
+  }
+
+  await preStep({ agent, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  for await (const chunk of stream({ sessionId: 's3' }, () => asyncStream(englishChunks()))) void chunk
+
+  // 模拟循环里上一轮留下的提醒、以及当前这一步的 assistant 消息已经落进历史。
+  const noticeSeq = addEvent('user/message', {
+    message: {
+      id: 'old-notice',
+      role: 'user',
+      content: [{ type: 'text', text: '【截断】英文思考又冒出来了。' }],
+      source: { kind: 'force-chinese-thinking', form: 'notice', summary: '旧提醒' },
+    },
+  }, { surfaceOp: 'append' })
+  const cutSeq = addEvent('assistant/message', {
+    message: {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: [{ type: 'reasoning', text: 'maybe he is frustrated that this is still English' }],
+    },
+  }, { surfaceOp: 'append' })
+  assert.ok(nodes.includes(cutSeq))
+
+  // 下一次 pre-step 开始前：整条 assistant 消息被一个插件记录替换掉。
+  await preStep({ agent, turn: 1, step: 2 }, async () => ({ kind: 'enter', messages: [] }))
+  const fold = appends.find((entry) => entry.type === 'user/message'
+    && entry.opts?.surfaceOp?.op === 'replace')
+  assert.ok(fold, 'cut assistant message must be folded from model-visible history')
+  assert.equal(fold.opts.surfaceOp.startSeq, noticeSeq)
+  assert.equal(fold.opts.surfaceOp.endSeq, cutSeq)
+  assert.deepEqual(fold.opts.sourceEventSeqs, [noticeSeq, cutSeq])
+  assert.ok(!nodes.includes(noticeSeq), 'previous loop reminder must be folded too')
+  assert.ok(!nodes.includes(cutSeq), 'the failed assistant node must leave the surface')
+  assert.match(fold.data.content[0].text, /英文思考已从模型可见历史中清除/)
+}
+
+// 9. 自定义文本/顺序；空白文本退回默认。
 {
   const { section } = harness({ text: '请始终用简体中文思考。', order: 42 })
   assert.equal(section.text, '请始终用简体中文思考。')

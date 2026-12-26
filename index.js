@@ -4,7 +4,8 @@
  * 运行结构：
  * 1. 在系统提示词最前部（默认顺序 1）常驻心法；
  * 2. 不再每步重复提醒。改为流内监看 reasoning：连续的英文功能词一冒头，就判断为滑坡；
- * 3. 第一次切断当前生成、丢掉尾部英文缓冲，再用一句心法发“打醒·清心·回神”；
+ * 3. 第一次切断当前生成、丢掉尾部英文缓冲，再在下一步前把已提交的失败 assistant 消息
+ *    和前面叠着的插件提示折叠掉；用一句心法发“打醒·清心·回神”；
  *    第二次截断并重跑；第三次（若配置允许则从第二步循环）直接抛错失败。回神消息只用一句心法。
  *
  * 说明：检测的是模型已经输出到流里的推理，不是隐藏思维本身；代码、路径、标识符、
@@ -331,6 +332,112 @@ export async function* guardEnglishStream(upstream, options = {}) {
   }
 }
 
+function messageOfEvent(session, event) {
+  try {
+    if (typeof session?.deriveEventMessage === 'function') return session.deriveEventMessage(event)
+  } catch {
+    // 退回原始事件里的 message。
+  }
+  return event?.data?.message
+}
+
+/**
+ * 把“被切断那一步”已经写入模型可见历史的东西整段折叠掉。
+ *
+ * 只靠 pending 缓冲不够：命中之前已经放行过的前缀、已提交的 assistant 消息，
+ * 以及前面几轮叠下来的插件提示，都会留在下一轮上下文里。这里把本次快照之后新增的
+ * assistant 消息、它配对完整的 tool/result、以及紧挨在它前面的连续插件提示，
+ * 一起替换成一条插件记录。
+ *
+ * @param {object} session - agent.session
+ * @param {Set<number>|number[]|undefined} before - 进入这一步前的 surface 节点快照
+ * @returns {number} 被折叠的节点数
+ */
+export function maskCutArtifacts(session, before) {
+  if (session === null || typeof session !== 'object') return 0
+  const eventAt = session.eventAt
+  const append = session.append
+  if (typeof eventAt !== 'function' || typeof append !== 'function') return 0
+  if (!Array.isArray(session.surface?.nodes)) return 0
+  const snapshot = before instanceof Set
+    ? before
+    : new Set(Array.isArray(before) ? before : [])
+  const nodes = [...session.surface.nodes]
+
+  const isNewAssistant = (seq) => {
+    if (snapshot.has(seq)) return false
+    const event = eventAt.call(session, seq)
+    return event !== undefined && event !== null
+      && event.type === 'assistant/message' && event.surfaceOp === 'append'
+  }
+  const isPluginNotice = (seq) => {
+    const event = eventAt.call(session, seq)
+    if (event === undefined || event === null || event.type !== 'user/message') return false
+    return messageOfEvent(session, event)?.source?.kind === 'force-chinese-thinking'
+  }
+
+  let cutIndex = -1
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    if (isNewAssistant(nodes[i])) {
+      cutIndex = i
+      break
+    }
+  }
+  if (cutIndex < 0) return 0
+
+  const cutEvent = eventAt.call(session, nodes[cutIndex])
+  const message = messageOfEvent(session, cutEvent)
+  const content = Array.isArray(message?.content) ? message.content : []
+  const callCount = content.reduce((count, block) => count + (block?.type === 'tool-call' ? 1 : 0), 0)
+
+  let endIndex = cutIndex
+  for (let i = cutIndex + 1; i < nodes.length && endIndex - cutIndex < callCount; i += 1) {
+    const nextEvent = eventAt.call(session, nodes[i])
+    if (nextEvent === undefined || nextEvent === null || nextEvent.type !== 'tool/result') break
+    endIndex = i
+  }
+  if (endIndex - cutIndex < callCount) return 0
+
+  // 往回把前几轮留下的连续插件提示、以及同批的失败 assistant 消息也收进这一次折叠。
+  let startIndex = cutIndex
+  while (startIndex > 0) {
+    const previous = nodes[startIndex - 1]
+    if (isPluginNotice(previous) || isNewAssistant(previous)) {
+      startIndex -= 1
+      continue
+    }
+    break
+  }
+
+  const span = nodes.slice(startIndex, endIndex + 1)
+  try {
+    append.call(session, 'user/message', {
+      id: 'force-chinese-thinking-clear-' + span[0] + '-' + span[span.length - 1],
+      role: 'user',
+      content: [{
+        type: 'text',
+        text: '〔force-chinese-thinking 插件〕上一段英文思考已从模型可见历史中清除；本轮重复提示也收拢在这里。这不是用户发言。',
+      }],
+      source: {
+        kind: 'force-chinese-thinking',
+        form: 'notice',
+        summary: '英文思考与本轮重复提示已折叠',
+      },
+    }, {
+      surfaceOp: {
+        op: 'replace',
+        startSeq: span[0],
+        endSeq: span[span.length - 1],
+      },
+      sourceEventSeqs: span,
+    })
+    return span.length
+  } catch {
+    // 单步清理失败不影响本步继续；下一次 pre-step 仍会再试。
+    return 0
+  }
+}
+
 /**
  * 注册心法，并装上流内英文处置。
  * @param ctx - Cordis 上下文（需要 systemPrompt 与 agents）。
@@ -351,7 +458,7 @@ export function apply(ctx, config = {}) {
   const ensureState = (sessionId) => {
     let state = sessions.get(sessionId)
     if (state === undefined) {
-      state = { turn: undefined, strikes: 0, pending: 0 }
+      state = { turn: undefined, strikes: 0, pending: 0, pendingScrub: false, surfaceBefore: undefined }
       sessions.set(sessionId, state)
     }
     return state
@@ -364,16 +471,33 @@ export function apply(ctx, config = {}) {
     interpolate: false,
   })
 
-  // 仅用来记“第几回合”：同一回合内连犯升级，换一回合重新从第一层开始。
+  // 记回合边界，并在被切断的下一步开始前，把上一步已提交的英文内容整段折叠掉。
   const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
     try {
-      const sessionId = payload?.agent?.session?.id
+      const session = payload?.agent?.session
+      const sessionId = session?.id
       if (sessionId !== undefined && sessionId !== null) {
         const state = ensureState(String(sessionId))
         if (state.turn !== payload.turn) {
           state.turn = payload.turn
           state.strikes = 0
           state.pending = 0
+          state.pendingScrub = false
+          state.surfaceBefore = undefined
+        }
+        if (state.pendingScrub) {
+          try {
+            const masked = maskCutArtifacts(session, state.surfaceBefore)
+            if (masked > 0) {
+              console.debug('[' + name + '] 已折叠英文尝试与本轮提示 · 节点数=' + masked + ' · session=' + sessionId)
+            }
+          } catch (error) {
+            console.debug('[' + name + '] 折叠失败 · ' + (error instanceof Error ? error.message : String(error)))
+          }
+          state.pendingScrub = false
+        }
+        if (Array.isArray(session?.surface?.nodes)) {
+          state.surfaceBefore = new Set(session.surface.nodes)
         }
       }
     } catch {
@@ -394,6 +518,7 @@ export function apply(ctx, config = {}) {
           if (returnToSecondStep) {
             state.strikes = 2
             state.pending += 1
+            state.pendingScrub = true
             console.debug(
               '[' + name + '] 英文思考回到第二步 · session=' + sessionId
               + ' · 第 2 步 · 清掉缓冲 ' + removedChars + ' 字',
@@ -405,6 +530,7 @@ export function apply(ctx, config = {}) {
           return 'fail'
         }
         state.pending += 1
+        state.pendingScrub = true
         console.debug(
           '[' + name + '] 英文思考冒头 · session=' + sessionId
           + ' · 第 ' + state.strikes + ' 次 · 清掉缓冲 ' + removedChars + ' 字',
